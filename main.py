@@ -1,197 +1,283 @@
 import os
 import logging
 import time
-import re
-import sys
-import signal
-from datetime import datetime
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, ParseMode
+from telegram.ext import Updater, CommandHandler, CallbackQueryHandler, CallbackContext
 from dotenv import load_dotenv
-from scraper import SMSHadiScraper
-import telegram
-from telegram import ParseMode
 
-# Load config
+from database import Database
+from themes import ThemeManager
+from favorites import FavoritesManager
+from poster import PosterGenerator
+
 load_dotenv()
 
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[logging.StreamHandler(sys.stdout)]
-)
+# Logger
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Config
-USERNAME = os.getenv("SMS_PANEL_USERNAME")
-PASSWORD = os.getenv("SMS_PANEL_PASSWORD")
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
+# Constants
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 
-if not all([USERNAME, PASSWORD, BOT_TOKEN, CHANNEL_ID]):
-    logger.error("❌ Missing environment variables. Check .env file.")
-    sys.exit(1)
+# Initialize components
+db = Database()
+fav_manager = FavoritesManager(db)
+poster_gen = PosterGenerator()
 
-# OTP Patterns (supports Arabic/English)
-OTP_KEYWORDS = ["code", "otp", "verification", "password", "verify", "pin", "کود", "رمز", "کد"]
-OTP_PATTERNS = [
-    r'کود\s*[:\-]?\s*(\d{3}-\d{3})',
-    r'کد\s*[:\-]?\s*(\d{3}-\d{3})',
-    r'رمز\s*[:\-]?\s*(\d{3}-\d{3})',
-    r'code\s*[:\-]?\s*(\d{3}-\d{3})',
-    r'code\s+(\d{6})',
-    r'(\d{3}-\d{3})',
-    r'(\d{6})',
-    r'OTP\s*[:\-]?\s*(\d+)',
-]
+# Mock current song for simulation
+current_songs = {} # user_id -> song_info
+user_last_action = {} # user_id -> timestamp
 
-SERVICE_MAPPINGS = {
-    'whatsapp': 'WhatsApp', 'facebook': 'Facebook', 'google': 'Google',
-    'telegram': 'Telegram', 'twitter': 'Twitter', 'instagram': 'Instagram',
-    'bank': 'Bank', 'gmail': 'Gmail', 'yahoo': 'Yahoo',
-    'واتساب': 'WhatsApp', 'وتساب': 'WhatsApp',
-}
+def is_spamming(user_id):
+    now = time.time()
+    last_time = user_last_action.get(user_id, 0)
+    if now - last_time < 0.5: # 0.5 seconds rate limit
+        return True
+    user_last_action[user_id] = now
+    return False
 
-class OTPProcessor:
-    def __init__(self):
-        self.processed_otps = set()
+def get_user_theme(user_id):
+    return db.get_user_theme(user_id)
 
-    def is_otp_message(self, msg):
-        if not msg: return False
-        lower = msg.lower()
-        has_kw = any(k in lower for k in OTP_KEYWORDS)
-        has_pat = any(re.search(p, msg, re.IGNORECASE) for p in OTP_PATTERNS)
-        return has_kw or has_pat
+def start(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if is_spamming(user_id): return
 
-    def extract_otp_code(self, msg):
-        for pattern in OTP_PATTERNS:
-            match = re.search(pattern, msg, re.IGNORECASE)
-            if match:
-                return match.group(1)
-        return None
+    theme_name = get_user_theme(user_id)
+    theme = ThemeManager.get_theme(theme_name)
 
-    def identify_service(self, cli, msg):
-        cli_lower = cli.lower() if cli else ""
-        msg_lower = msg.lower()
-        for key, service in SERVICE_MAPPINGS.items():
-            if key in cli_lower or key in msg_lower:
-                return service
-        return "Unknown Service"
+    update.message.reply_text(
+        f"{theme.emoji} **WELCOME TO MUSIC BOT**\n\n"
+        f"Use /play to see the Now Playing panel\n"
+        f"Use /settings to change your theme\n"
+        f"Use /fav to see your favorites\n"
+        f"Use /like or /unlike to manage current song",
+        parse_mode=ParseMode.MARKDOWN
+    )
 
-    def normalize_phone_number(self, num):
-        if not num or num == 'N/A': return "Number not available"
-        cleaned = re.sub(r'[^\d+]', '', num)
-        if not cleaned: return "Invalid number"
-        if cleaned.startswith('880'): return f"+{cleaned}"
-        if cleaned.startswith('0'): return f"+880{cleaned[1:]}"
-        if len(cleaned) == 10: return f"+880{cleaned}"
-        if len(cleaned) == 11 and cleaned.startswith('1'): return f"+88{cleaned}"
-        return f"+{cleaned}" if not cleaned.startswith('+') else cleaned
+def settings(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if is_spamming(user_id): return
 
-    def format_timestamp(self, date_str):
-        if not date_str or date_str == 'N/A': return "Time not available"
-        formats = ['%Y-%m-%d %H:%M:%S', '%d/%m/%Y %H:%M']
-        for fmt in formats:
-            try:
-                return datetime.strptime(date_str, fmt).strftime("%B %d, %Y - %I:%M %p")
-            except: pass
-        return date_str
+    theme_name = get_user_theme(user_id)
+    theme = ThemeManager.get_theme(theme_name)
 
-    def generate_message_id(self, data):
-        return f"{data['number']}_{data['cli']}_{data['date']}"
+    keyboard = [
+        [
+            InlineKeyboardButton("🎨 Classic", callback_data="set_theme_classic"),
+            InlineKeyboardButton("🌙 Dark", callback_data="set_theme_dark")
+        ],
+        [
+            InlineKeyboardButton("⚡ Neon", callback_data="set_theme_neon"),
+            InlineKeyboardButton("👑 Gold", callback_data="set_theme_gold")
+        ],
+        [InlineKeyboardButton(theme.back_btn, callback_data="back_to_main")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
 
-    def process_message(self, data):
-        if not self.is_otp_message(data['full_message']):
-            return None
-        msg_id = self.generate_message_id(data)
-        if msg_id in self.processed_otps:
-            return None
-        otp = self.extract_otp_code(data['full_message'])
-        if not otp:
-            return None
-        service = self.identify_service(data['cli'], data['full_message'])
-        phone = self.normalize_phone_number(data['number'])
-        time_fmt = self.format_timestamp(data['date'])
-        result = {
-            'message_id': msg_id,
-            'service': service,
-            'phone_number': phone,
-            'otp_code': otp,
-            'received_time': time_fmt,
-            'full_message': data['full_message'],
-        }
-        self.processed_otps.add(msg_id)
-        logger.info(f"✅ Processed OTP for {service}: {otp}")
-        return result
+    update.message.reply_text(
+        f"{theme.settings}\n{theme.separator}\n\nSelect your preferred theme:",
+        reply_markup=reply_markup
+    )
 
-class TelegramBot:
-    def __init__(self, token, channel_id):
-        self.bot = telegram.Bot(token=token)
-        self.channel_id = channel_id
+def favorites_cmd(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if is_spamming(user_id): return
 
-    def send_otp(self, data):
-        message = f"""
-🔐 **NEW OTP RECEIVED** 🔐
-─────────────────────────────
-**Service:** {data['service']}
-**Phone Number:** `{data['phone_number']}`
-**OTP Code:** `{data['otp_code']}`
-**Received:** {data['received_time']}
-**Full Message:** {data['full_message']}
-**Status:** ✅ Active
-─────────────────────────────
-⚠️ **Security Warning:** Do not share this code with anyone
-""".strip()
-        try:
-            self.bot.send_message(
-                chat_id=self.channel_id,
-                text=message,
-                parse_mode=ParseMode.MARKDOWN,
-                disable_web_page_preview=True
-            )
-            logger.info(f"📤 OTP sent for {data['service']}")
-            return True
-        except Exception as e:
-            logger.error(f"❌ Telegram error: {e}")
-            return False
+    theme_name = get_user_theme(user_id)
+    theme = ThemeManager.get_theme(theme_name)
 
-class OTPForwarder:
-    def __init__(self):
-        self.scraper = SMSHadiScraper(USERNAME, PASSWORD)
-        self.processor = OTPProcessor()
-        self.telegram = TelegramBot(BOT_TOKEN, CHANNEL_ID)
-        self.running = False
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
+    msg = fav_manager.format_favorites_message(user_id, theme_name)
 
-    def _signal_handler(self, signum, frame):
-        logger.info("🛑 Shutdown requested")
-        self.running = False
+    favs = fav_manager.get_favorites(user_id)
+    keyboard = []
+    for i, fav in enumerate(favs):
+        keyboard.append([
+            InlineKeyboardButton(f"▶️ {fav['song_title']}", callback_data=f"play_fav_{i}"),
+            InlineKeyboardButton("🗑", callback_data=f"unfav_{i}")
+        ])
 
-    def run(self):
-        logger.info("🚀 Starting OTP Forwarder...")
-        if not self.scraper.login():
-            logger.error("❌ Failed to login to panel")
-            return
+    reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
+    update.message.reply_text(msg, reply_markup=reply_markup)
 
-        self.running = True
-        logger.info("🟢 Running. Press Ctrl+C to stop.")
-        try:
-            while self.running:
-                messages = self.scraper.fetch_messages()
-                for msg in messages:
-                    otp_data = self.processor.process_message(msg)
-                    if otp_
-                        self.telegram.send_otp(otp_data)
-                        time.sleep(1)
-                if not messages:
-                    logger.debug("📭 No new messages")
-                for _ in range(10):  # Poll every 10 seconds
-                    if not self.running:
-                        break
-                    time.sleep(1)
-        finally:
-            logger.info("🔴 Stopped")
+def like_cmd(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if is_spamming(user_id): return
+
+    theme_name = get_user_theme(user_id)
+    theme = ThemeManager.get_theme(theme_name)
+
+    song = current_songs.get(user_id)
+    if not song:
+        update.message.reply_text("❌ No music is currently playing. Use /play first!")
+        return
+
+    success = fav_manager.add_to_favorites(user_id, song['title'], song['url'])
+    if success:
+        update.message.reply_text(theme.added_fav)
+    else:
+        update.message.reply_text("ℹ️ Song is already in your favorites.")
+
+def unlike_cmd(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if is_spamming(user_id): return
+
+    song = current_songs.get(user_id)
+    if not song:
+        update.message.reply_text("❌ No music is currently playing.")
+        return
+
+    fav_manager.remove_from_favorites(user_id, song['url'])
+    update.message.reply_text("❌ Removed from favorites.")
+
+def clearfav_cmd(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    is_owner = (user_id == OWNER_ID)
+
+    if fav_manager.clear_favorites(user_id, is_owner):
+        update.message.reply_text("✅ All favorites cleared (Owner only).")
+    else:
+        update.message.reply_text("❌ Permission denied. Only owner can clear all favorites.")
+
+def play_sim(update: Update, context: CallbackContext):
+    user_id = update.effective_user.id
+    if is_spamming(user_id): return
+
+    theme_name = get_user_theme(user_id)
+    theme = ThemeManager.get_theme(theme_name)
+
+    song_info = {
+        'title': "Awesome Beats #1",
+        'duration': "3:45",
+        'views': "5.5M views",
+        'url': "https://music.example.com/track1",
+        'art': "https://picsum.photos/450/450?random=1"
+    }
+    current_songs[user_id] = song_info
+
+    send_now_playing(update.message.reply_photo if update.message else update.callback_query.message.reply_photo, user_id, song_info, theme)
+
+def send_now_playing(reply_func, user_id, song_info, theme):
+    poster_path = f"poster_{user_id}.png"
+    poster_gen.create_poster(
+        song_info['title'], song_info['duration'], song_info['views'], "1:15", song_info['art'], poster_path
+    )
+
+    keyboard = [
+        [
+            InlineKeyboardButton("⏮", callback_data="prev"),
+            InlineKeyboardButton("⏯", callback_data="pause"),
+            InlineKeyboardButton("⏭", callback_data="next")
+        ],
+        [
+            InlineKeyboardButton(theme.like_btn, callback_data="like_current"),
+            InlineKeyboardButton("📻 Playlist", callback_data="playlist")
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    with open(poster_path, 'rb') as photo:
+        reply_func(
+            photo=photo,
+            caption=f"{theme.now_playing}\n{theme.separator}\n\nTitle: {song_info['title']}",
+            reply_markup=reply_markup
+        )
+    if os.path.exists(poster_path):
+        os.remove(poster_path)
+
+def button_handler(update: Update, context: CallbackContext):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if is_spamming(user_id):
+        query.answer("Slow down!")
+        return
+
+    data = query.data
+
+    if data.startswith("set_theme_"):
+        new_theme = data.replace("set_theme_", "")
+        db.set_user_theme(user_id, new_theme)
+        theme = ThemeManager.get_theme(new_theme)
+        query.answer(f"Theme changed to {theme.name}")
+        query.edit_message_text(f"✅ Theme updated to **{theme.name}**!", parse_mode=ParseMode.MARKDOWN)
+
+    elif data == "like_current":
+        theme_name = get_user_theme(user_id)
+        theme = ThemeManager.get_theme(theme_name)
+        song = current_songs.get(user_id)
+        if song:
+            success = fav_manager.add_to_favorites(user_id, song['title'], song['url'])
+            if success:
+                query.answer(theme.added_fav)
+            else:
+                query.answer("Already in favorites")
+        else:
+            query.answer("No song playing")
+
+    elif data.startswith("play_fav_"):
+        idx = int(data.replace("play_fav_", ""))
+        favs = fav_manager.get_favorites(user_id)
+        if 0 <= idx < len(favs):
+            fav = favs[idx]
+            song_info = {
+                'title': fav['song_title'],
+                'duration': "N/A",
+                'views': "Favorite",
+                'url': fav['song_url'],
+                'art': None
+            }
+            current_songs[user_id] = song_info
+            theme_name = get_user_theme(user_id)
+            theme = ThemeManager.get_theme(theme_name)
+            query.answer(f"Playing: {fav['song_title']}")
+            send_now_playing(query.message.reply_photo, user_id, song_info, theme)
+        else:
+            query.answer("Song not found")
+
+    elif data.startswith("unfav_"):
+        idx = int(data.replace("unfav_", ""))
+        favs = fav_manager.get_favorites(user_id)
+        if 0 <= idx < len(favs):
+            fav = favs[idx]
+            fav_manager.remove_from_favorites(user_id, fav['song_url'])
+            query.answer("Removed from favorites")
+            # Refresh favorites list
+            theme_name = get_user_theme(user_id)
+            msg = fav_manager.format_favorites_message(user_id, theme_name)
+            new_favs = fav_manager.get_favorites(user_id)
+            keyboard = []
+            for i, f in enumerate(new_favs):
+                keyboard.append([
+                    InlineKeyboardButton(f"▶️ {f['song_title']}", callback_data=f"play_fav_{i}"),
+                    InlineKeyboardButton("🗑", callback_data=f"unfav_{i}")
+                ])
+            reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
+            query.edit_message_text(msg, reply_markup=reply_markup)
+        else:
+            query.answer("Song not found")
+
+    elif data == "back_to_main":
+        query.answer()
+        query.edit_message_text("Main Menu. Use /start or /play")
+
+    else:
+        query.answer("Feature coming soon!")
+
+def main():
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "MOCK_TOKEN")
+    updater = Updater(token)
+    dp = updater.dispatcher
+
+    dp.add_handler(CommandHandler("start", start))
+    dp.add_handler(CommandHandler("settings", settings))
+    dp.add_handler(CommandHandler("fav", favorites_cmd))
+    dp.add_handler(CommandHandler("like", like_cmd))
+    dp.add_handler(CommandHandler("unlike", unlike_cmd))
+    dp.add_handler(CommandHandler("play", play_sim))
+    dp.add_handler(CommandHandler("clearfav", clearfav_cmd))
+    dp.add_handler(CallbackQueryHandler(button_handler))
+
+    logger.info("Bot logic initialized.")
 
 if __name__ == "__main__":
-    app = OTPForwarder()
-    app.run()
+    main()
